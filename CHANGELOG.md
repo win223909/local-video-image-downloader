@@ -4,6 +4,19 @@ This file follows a small Keep a Changelog-style format. It intentionally does n
 
 ## [Unreleased]
 
+## [0.1.59] - 2026-12-26
+
+### Fixed
+
+- Match public Xiaohongshu galleries and video streams to the requested note, preserve image order and reject incomplete galleries. Distinguish optional recommendations from required sign-in or verification.
+- Recognize shared links with an escaped colon in the HTTP or HTTPS scheme.
+- Improve Douyin video selection and report the downloaded resolution. Tighten media validation and handling of incomplete downloads.
+- Keep the original files available after interrupted iPhone conversions and prevent conflicting conversions from overwriting files.
+
+### Changed
+
+- On macOS, prefer isolated Playwright WebKit for Xiaohongshu notes when available. The macOS installer and updater now try to install WebKit separately from Chromium. Older updaters may need the new installer to add WebKit.
+
 ## [0.1.58] - 2026-11-10
 
 ### Fixed

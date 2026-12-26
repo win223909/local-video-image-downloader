@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import io
 import ipaddress
+from itertools import count
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -46,7 +48,7 @@ from video_downloader.worker import run_download_worker
 from local_agent.updater import build_fingerprint, reconcile_status, write_status
 
 
-AGENT_VERSION = "0.1.58"
+AGENT_VERSION = "0.1.59"
 DEFAULT_HOST = os.environ.get("LOCAL_AGENT_HOST", "0.0.0.0")
 DEFAULT_PORT = 17890
 PAIRING_TTL_SECONDS = 10 * 60
@@ -332,12 +334,13 @@ class AgentState:
             raise HTTPException(status_code=429, detail="已有多个任务正在处理，请等待完成后重试。")
 
     def claim_conversion(self, task: AgentTask, source: Path) -> None:
+        if "iPhone相册版" in source.stem:
+            raise HTTPException(status_code=400, detail="该文件已经是 iPhone 相册版。")
         self.require_capacity()
-        output = iphone_output_path(source)
-        if output in self.conversion_paths:
+        if task.conversion_path is not None or source in self.conversion_paths:
             raise HTTPException(status_code=409, detail="该文件正在转换，请等待完成。")
-        self.conversion_paths.add(output)
-        task.conversion_path = output
+        self.conversion_paths.add(source)
+        task.conversion_path = source
 
     def clear_completed_tasks(self) -> int:
         active_statuses = {"queued", "running", "downloading", "converting"}
@@ -514,9 +517,6 @@ def start_local_iphone_conversion(request: LocalVideoConversionRequest) -> dict[
         message = public_error(exc) if isinstance(exc, VideoDownloaderError) else str(exc)
         raise HTTPException(status_code=400, detail=message) from exc
 
-    if "iPhone相册版" in source_path.stem:
-        raise HTTPException(status_code=400, detail="该文件已经是 iPhone 相册版。")
-
     task = AgentTask(
         id=uuid4().hex,
         text=str(source_path),
@@ -584,12 +584,11 @@ def start_download(task_id: str, request: DownloadRequest) -> dict[str, str]:
 @app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(require_auth)])
 def cancel_download(task_id: str) -> dict[str, Any]:
     task = state.get_task(task_id)
-    if task.status not in {"queued", "downloading", "converting"}:
-        return {"ok": True, "status": task.status}
-
-    is_conversion = task.status == "converting" or task.stage == "convert"
-    stopping_message = "正在停止转换..." if is_conversion else "正在停止下载..."
     with state.lock:
+        if task.status not in {"queued", "downloading", "converting"}:
+            return {"ok": True, "status": task.status}
+        is_conversion = task.status == "converting" or task.stage == "convert"
+        stopping_message = "正在停止转换..." if is_conversion else "正在停止下载..."
         task.cancel_requested = True
         task.message = stopping_message
         task.progress = {
@@ -900,6 +899,9 @@ def run_download_task(task_id: str, format_key: str | None) -> None:
         return
 
     with state.lock:
+        if result.video_resolution and resolved.source == "douyin-share" and resolved.info.formats:
+            measured = replace(resolved.info.formats[0], resolution=result.video_resolution)
+            task.resolved = replace(resolved, info=replace(resolved.info, formats=[measured]))
         task.result = result
         task.status = "completed"
         task.stage = "download"
@@ -932,26 +934,13 @@ def _run_iphone_conversion_task(task_id: str, file_index: int) -> None:
         if not is_convertible_video_file(source_path):
             fail_task(task, VideoDownloaderError("当前文件不是可转换的视频文件。", code="format_unavailable"))
             return
-        output_path = iphone_output_path(source_path)
-        if output_path.exists() and output_path.stat().st_size > 0 and output_path.stat().st_mtime_ns >= source_path.stat().st_mtime_ns:
-            merged_files = append_result_file(result.files, output_path)
-            with state.lock:
-                task.result = DownloadResult(output_dir=result.output_dir, files=merged_files)
-                task.status = "completed"
-                task.stage = "download"
-                task.message = "已生成 iPhone 相册版"
-                task.progress = {"percent": 1, "text": "已生成 iPhone 相册版"}
-                task.updated_at = time.time()
-            return
-
         ffmpeg = ffmpeg_status().get("ffmpeg")
         if not ffmpeg:
             fail_task(task, VideoDownloaderError("该功能需要 FFmpeg，请先安装 FFmpeg 后再转换。", code="ffmpeg_missing"))
             return
 
         update_task(task, status="converting", stage="convert", message="正在本机转换为 iPhone 相册格式...", progress={"percent": 0, "text": "正在本机转换为 iPhone 相册格式..."})
-        convert_video_for_iphone(Path(str(ffmpeg)), source_path, output_path, task)
-        merged_files = append_result_file(result.files, output_path)
+        convert_video_for_iphone(Path(str(ffmpeg)), source_path, iphone_output_path(source_path), task)
     except DownloadCancelled:
         cancel_task(task, was_conversion=True)
         return
@@ -962,17 +951,10 @@ def _run_iphone_conversion_task(task_id: str, file_index: int) -> None:
         fail_task(task, exc)
         return
     except Exception as exc:
+        if task.cancel_requested:
+            cancel_task(task, was_conversion=True)
+            return
         fail_task(task, VideoDownloaderError("转换失败，请稍后重试。", code="unknown", raw_message=str(exc)))
-        return
-
-    with state.lock:
-        task.result = DownloadResult(output_dir=result.output_dir, files=merged_files)
-        task.status = "completed"
-        task.stage = "download"
-        task.message = "已生成 iPhone 相册版"
-        task.progress = {"percent": 1, "text": "已生成 iPhone 相册版"}
-        task.cancel_requested = False
-        task.updated_at = time.time()
 
 
 def update_task(task: AgentTask, **updates: Any) -> None:
@@ -984,8 +966,10 @@ def update_task(task: AgentTask, **updates: Any) -> None:
 
 def fail_task(task: AgentTask, error: VideoDownloaderError) -> None:
     with state.lock:
-        task.status = "failed"
         task.error = public_error(error)
+        if task.status == "converting" or task.stage == "convert":
+            task.progress = {**task.progress, "status": "failed", "text": task.error}
+        task.status = "failed"
         task.error_code = error.code
         task.message = task.error
         task.cancel_requested = False
@@ -1059,23 +1043,45 @@ def iphone_output_path(source_path: Path) -> Path:
     return source_path.with_name(f"{source_path.stem} iPhone相册版.mp4")
 
 
-def append_result_file(files: list[Path], path: Path) -> list[Path]:
-    resolved_path = path.expanduser().resolve()
-    result = [file for file in files if file.expanduser().resolve() != resolved_path]
-    result.append(resolved_path)
-    return result
-
-
-def convert_video_for_iphone(ffmpeg: Path, source_path: Path, output_path: Path, task: AgentTask) -> None:
+def convert_video_for_iphone(ffmpeg: Path, source_path: Path, output_path: Path, task: AgentTask) -> Path:
     if source_path == output_path:
-        return
+        raise VideoDownloaderError("当前文件不是可转换的视频文件。", code="format_unavailable")
 
-    temp_path = output_path.with_name(f".{output_path.name}.tmp")
-    temp_path.unlink(missing_ok=True)
+    ensure_task_not_cancelled(task)
+    with TemporaryDirectory(prefix=".media-convert-", dir=output_path.parent) as temporary:
+        temp_path = Path(temporary) / "video.mp4"
+        encode_iphone_video(ffmpeg, source_path, temp_path, task)
+        return finish_iphone_conversion(task, temp_path, output_path)
+
+
+def finish_iphone_conversion(task: AgentTask, temp_path: Path, requested: Path) -> Path:
+    # Windows rename and POSIX link publish a complete file without replacing any existing entry.
+    publish = os.rename if os.name == "nt" else os.link
+    for index in count():
+        candidate = requested if index == 0 else requested.with_name(f"{requested.stem} ({index}){requested.suffix}")
+        # Let cancellation win between retries, never between publication and completion.
+        with state.lock:
+            ensure_task_not_cancelled(task)
+            try:
+                publish(temp_path, candidate)
+            except FileExistsError:
+                continue
+            if task.result:
+                files = [path for path in task.result.files if path != candidate]
+                task.result = replace(task.result, files=[*files, candidate])
+            task.status = "completed"
+            task.stage = "download"
+            task.message = "已生成 iPhone 相册版"
+            task.progress = {"percent": 1, "text": task.message}
+            task.updated_at = time.time()
+            return candidate
+
+
+def encode_iphone_video(ffmpeg: Path, source_path: Path, temp_path: Path, task: AgentTask) -> None:
     duration = media_duration_seconds(source_path)
     command = [
         str(ffmpeg),
-        "-y",
+        "-n",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -1122,22 +1128,15 @@ def convert_video_for_iphone(ffmpeg: Path, source_path: Path, output_path: Path,
         elif line == "progress=end":
             update_task(task, progress={"percent": 0.99, "text": "正在整理转换文件..."})
 
-    try:
-        return_code, stderr_text = run_media_process(
-            command, check_cancelled=lambda: ensure_task_not_cancelled(task),
-            on_line=on_line, on_process=record_process,
-        )
-        ensure_task_not_cancelled(task)
-    except Exception:
-        temp_path.unlink(missing_ok=True)
-        raise
-
-    if return_code != 0 or not temp_path.exists() or temp_path.stat().st_size == 0:
-        temp_path.unlink(missing_ok=True)
+    ensure_task_not_cancelled(task)
+    return_code, stderr_text = run_media_process(
+        command, check_cancelled=lambda: ensure_task_not_cancelled(task),
+        on_line=on_line, on_process=record_process,
+    )
+    ensure_task_not_cancelled(task)
+    if return_code != 0 or not temp_path.is_file() or temp_path.stat().st_size == 0:
         message = stderr_text.strip() or "FFmpeg 转换失败。"
         raise VideoDownloaderError(f"转换失败：{message}", code="ffmpeg_convert_failed", raw_message=message)
-
-    temp_path.replace(output_path)
 
 
 def media_duration_seconds(path: Path) -> float:

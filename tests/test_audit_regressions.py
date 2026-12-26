@@ -94,7 +94,7 @@ def test_windows_picker_uses_utf8(tmp_path, monkeypatch, picker):
     assert str(picker(tmp_path)) == "D:\\桌面\\视频.mp4"
 
 
-def fake_ydl(monkeypatch, output):
+def fake_ydl(monkeypatch, output_name):
     class YDL:
         def __init__(self, options):
             self.params = options
@@ -107,25 +107,36 @@ def fake_ydl(monkeypatch, output):
             pp._progress_hooks = []
             self.pp = pp
         def download(self, urls):
-            if output is not None:
+            if output_name is not None:
+                output = Path(self.params["outtmpl"]).parent / output_name
+                output.write_bytes(b"new download")
                 self.pp.run({"filepath": str(output)})
             return 0
     monkeypatch.setattr(core.yt_dlp, "YoutubeDL", YDL)
 
 
-def test_download_returns_own_existing_file_not_newer_neighbor(tmp_path, monkeypatch):
-    own = tmp_path / "own.mp4"
-    own.write_bytes(b"fixture")
-    (tmp_path / "private.txt").write_text("fixture")
-    fake_ydl(monkeypatch, own)
-    assert core.download_video("https://example.test/video", "best", tmp_path).files == [own]
+def test_download_returns_staged_file_not_existing_file_or_neighbor(tmp_path, monkeypatch):
+    original = tmp_path / "own.mp4"
+    original.write_bytes(b"original")
+    neighbor = tmp_path / "private.txt"
+    neighbor.write_text("fixture")
+    fake_ydl(monkeypatch, original.name)
+    result = core.download_video("https://example.test/video", "best", tmp_path)
+    assert result.files == [tmp_path / "own (1).mp4"]
+    assert result.files[0].read_bytes() == b"new download"
+    assert original.read_bytes() == b"original"
+    assert neighbor.read_text() == "fixture"
+    assert set(tmp_path.iterdir()) == {original, neighbor, result.files[0]}
 
 
 def test_download_never_falls_back_to_unrelated_file(tmp_path, monkeypatch):
-    (tmp_path / "private.txt").write_text("fixture")
+    neighbor = tmp_path / "private.txt"
+    neighbor.write_text("fixture")
     fake_ydl(monkeypatch, None)
     with pytest.raises(core.VideoDownloaderError, match="输出文件"):
         core.download_video("https://example.test/video", "best", tmp_path)
+    assert list(tmp_path.iterdir()) == [neighbor]
+    assert neighbor.read_text() == "fixture"
 
 
 @pytest.mark.parametrize("body,mime", [(b"<html>denied</html>", "text/html"), (b'{"error":1}', "application/octet-stream"), (b"", "video/mp4")])

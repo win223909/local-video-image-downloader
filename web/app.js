@@ -1,5 +1,5 @@
 const AGENT_BASE = resolveAgentBase();
-const WEB_VERSION = "0.1.58";
+const WEB_VERSION = "0.1.59";
 const INSTALLER_LINK_ENDPOINT = resolveInstallerLinkEndpoint();
 const INSTALLER_FILES = {
   macos: "./downloads/VideoDownloaderAgent-macOS.zip",
@@ -269,6 +269,14 @@ const STATIC_TRANSLATIONS = [
   ["下载完成，正在处理文件...", "Download completed. Processing files..."],
   ["正在处理平台验证...", "Handling platform verification..."],
   ["该内容需要平台验证，当前无法无感解析。", "This content requires platform verification and cannot be parsed automatically."],
+  ["小红书限制了当前网络的访问，请稍后在小红书确认笔记可以公开浏览。", "Xiaohongshu restricted access from this network. Check later that the post is publicly accessible."],
+  ["小红书提示笔记暂时无法浏览，且当前网络访问受限。请稍后在浏览器中确认。", "Xiaohongshu says the post is temporarily unavailable and network access is restricted. Check again in your browser later."],
+  ["小红书短链未能定位到笔记，请重新分享或粘贴完整笔记地址。", "The Xiaohongshu short link did not lead to a post. Share it again or paste the full post URL."],
+  ["小红书提示当前笔记暂时无法浏览，请在小红书确认后重新分享。", "Xiaohongshu says this post is temporarily unavailable. Check it in the app before sharing again."],
+  ["小红书没有返回目标笔记，请重新复制完整的公开笔记链接。", "Xiaohongshu did not return this post. Copy its full public share link again."],
+  ["小红书没有返回完整组图，请重新分享笔记后再试。", "Xiaohongshu did not return the full gallery. Share the post again and retry."],
+  ["小红书没有返回可确认的笔记类型。", "Xiaohongshu did not return a recognizable post type."],
+  ["小红书没有返回目标笔记，链接可能已失效或缺少分享参数；请重新复制完整的公开笔记链接。", "The Xiaohongshu link may have expired or be incomplete. Copy the full public share link again."],
   ["这条小红书内容没有返回可下载的视频流，也没有拿到可确认的图片资源。请重新复制分享链接后再试。", "This Xiaohongshu post did not return a downloadable video stream or confirmed image resources. Copy the share link again and try."],
   ["平台没有返回可下载的视频资源，请换一个公开链接再试。", "The platform did not return a downloadable video resource. Try another public link."],
   ["暂不支持这个链接，或平台没有返回可解析的内容。", "This link is not supported yet, or the platform did not return parseable content."],
@@ -314,6 +322,8 @@ const STATIC_TRANSLATIONS = [
   ["平台返回图片", "Platform image"],
   ["必要时合并音视频", "Merge audio and video if needed"],
   ["未知分辨率", "Unknown resolution"],
+  ["媒体文件长度无效，请重新下载。", "The reported file size is invalid. Download again."],
+  ["媒体文件下载不完整，请重新下载。", "The media download is incomplete. Download again."],
   ["平台没有返回可确认的图片资源。", "The platform did not return confirmed image resources."],
   ["下载失败，请重新解析后再试。", "Download failed. Parse again and try."],
   ["无法打开文件夹选择窗口，请手动输入保存目录。", "Could not open the folder picker. Enter the save folder manually."],
@@ -1241,15 +1251,22 @@ function renderLocalConversionTask(task) {
   els.conversionTab.classList.toggle("has-active-task", ["queued", "converting"].includes(task.status));
   const progress = task.progress || {};
   show(els.localConversionProgress);
-  setLocalConversionProgress(progress.percent || 0, localizeUserMessage(progress.text || task.error || task.message || ""));
   els.selectLocalVideoButton.disabled = isConverting;
   els.startLocalConversionButton.disabled = isConverting || !localVideoSelection?.source_path;
   els.stopLocalConversionButton.disabled = Boolean(task.cancel_requested);
   els.stopLocalConversionButton.classList.toggle("hidden", !isConverting);
 
-  if (task.status === "completed") {
+  if (task.status === "failed") {
+    const message = task.message !== progress.text ? task.message : "";
+    setLocalConversionProgress(0, task.error || message || ui("转换失败，请稍后重试。"));
+  } else if (task.status === "cancelled") {
+    setLocalConversionProgress(progress.percent || 0, ui("转换已停止。"));
+  } else if (task.status === "completed") {
+    setLocalConversionProgress(1, ui("已生成 iPhone 相册版"));
     const file = (task.result?.file_items || []).find((item) => item.iphone_ready) || null;
     if (file) renderLocalConversionResult(task.task_id, task.result.output_dir, file);
+  } else {
+    setLocalConversionProgress(progress.percent || 0, progress.text || task.message || "");
   }
 }
 
@@ -1517,7 +1534,9 @@ function renderTask(task) {
     els.downloadButton.disabled = !task.info;
     hide(els.stopDownloadButton);
   }
-  if (isConverting && task.result) {
+  const stoppedConversion = task.stage === "convert" && ["cancelled", "failed"].includes(task.status);
+  const hasFiles = task.result?.file_items?.length || task.result?.files?.length;
+  if (isConverting || (stoppedConversion && hasFiles)) {
     renderResult(task.result);
   }
   if (task.status === "completed") {

@@ -120,7 +120,7 @@ def main() -> int:
         install_requirements(app_dir)
 
         status("running", "正在检查后台浏览器组件...", percent=0.84, version=latest_version)
-        install_playwright_chromium(app_dir)
+        install_playwright_browsers(app_dir)
 
         status("restarting", "文件已安装，正在验证本地助手重启...", percent=0.95, version=latest_version)
         if args.restart:
@@ -422,16 +422,18 @@ def install_requirements(app_dir: Path) -> None:
     raise RuntimeError("Python 依赖更新失败。")
 
 
-def install_playwright_chromium(app_dir: Path) -> None:
+def install_playwright_browsers(app_dir: Path) -> None:
     if not (app_dir / "requirements-agent.txt").exists():
         return
-    for host in playwright_hosts():
-        env = os.environ.copy()
-        if host:
-            env["PLAYWRIGHT_DOWNLOAD_HOST"] = host
-        if run_quiet([sys.executable, "-m", "playwright", "install", "chromium"], env=env):
-            return
-    # Browser fallback can be unavailable without blocking core yt-dlp updates.
+    # Optional engines are independent: a failed download must not prevent the other install.
+    engines = ["chromium", "webkit"] if sys.platform == "darwin" else ["chromium"]
+    for engine in engines:
+        for host in playwright_hosts():
+            env = os.environ.copy()
+            if host:
+                env["PLAYWRIGHT_DOWNLOAD_HOST"] = host
+            if run_quiet([sys.executable, "-m", "playwright", "install", engine], env=env):
+                break
 
 
 def pip_index_urls() -> list[str]:

@@ -131,6 +131,28 @@ def test_video_keeps_first_cdn_when_probes_are_inconclusive(monkeypatch: pytest.
     assert douyin.preferred_play_addr({"url_list": urls}, NOTE_URL) == urls[0]
 
 
+def test_video_chooses_best_offered_rendition_and_uses_stream_not_upload_dimensions(monkeypatch):
+    from video_downloader.resolver import make_douyin_resolved_video
+
+    low = "https://example.test/one.mp4?ratio=720p"
+    high = "https://example.test/two.mp4"
+    video = {
+        "width": 1080, "height": 1920, "play_addr": {"url_list": [low]},
+        "bit_rate": [{"play_addr": {"width": 1080, "height": 1920, "url_list": [high]}}],
+    }
+    item = {"aweme_id": VIDEO_ID, "video": video}
+    page = f"https://www.douyin.com/video/{VIDEO_ID}"
+    monkeypatch.setattr(douyin, "video_url_works", lambda url, headers: True)
+    offered = douyin.share_info_from_item(item, page)
+    assert offered.play_url == high and offered.play_candidates == [low]
+    assert make_douyin_resolved_video(page, offered).info.formats[0].resolution == "1080x1920"
+
+    monkeypatch.setattr(douyin, "video_url_works", lambda url, headers: url == low)
+    fallback = douyin.share_info_from_item(item, page)
+    assert fallback.play_url == low
+    assert make_douyin_resolved_video(page, fallback).info.formats[0].resolution == "720p"
+
+
 def test_image_post_without_images_does_not_fall_back_to_video(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_share_page(
         monkeypatch,
