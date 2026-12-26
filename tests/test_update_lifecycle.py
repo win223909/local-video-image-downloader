@@ -39,13 +39,28 @@ def update_case(tmp_path, monkeypatch):
     monkeypatch.setattr(updater, "fetch_json", lambda url: {"version": "0.1.2", "agent_url": "source.zip", "agent_sha256": updater.sha256(archive)})
     monkeypatch.setattr(updater, "download_file", lambda url, target: shutil.copy2(archive, target))
     monkeypatch.setattr(updater, "install_requirements", lambda app: None)
-    monkeypatch.setattr(updater, "install_playwright_chromium", lambda app: None)
+    monkeypatch.setattr(updater, "install_playwright_browsers", lambda app: None)
     monkeypatch.setattr(updater, "read_agent_health", lambda: {"instance_id": "old", "pid": 123})
     return app
 
 
 def status(app):
     return json.loads((app / ".runtime/update-status.json").read_text())
+
+
+@pytest.mark.parametrize("system,expected", [
+    ("darwin", ["chromium", "chromium", "webkit"]),
+    ("win32", ["chromium", "chromium"]),
+    ("linux", ["chromium", "chromium"]),
+])
+def test_browser_downloads_are_optional_and_independent(tmp_path, monkeypatch, system, expected):
+    (tmp_path / "requirements-agent.txt").touch()
+    run = Mock(side_effect=lambda cmd, env: cmd[-1] == "webkit")
+    monkeypatch.setattr(updater.sys, "platform", system)
+    monkeypatch.setattr(updater, "playwright_hosts", lambda: ["", "https://mirror.test"])
+    monkeypatch.setattr(updater, "run_quiet", run)
+    updater.install_playwright_browsers(tmp_path)
+    assert [call.args[0][-1] for call in run.call_args_list] == expected
 
 
 def test_completed_only_after_verified_restart(update_case, monkeypatch):

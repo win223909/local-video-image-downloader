@@ -389,7 +389,12 @@ def test_douyin_unrelated_detail_does_not_verify_network_video(
 
 @pytest.mark.parametrize(
     ("final_path", "error_code"),
-    [("/404", "platform_link_expired"), ("/login", "platform_verification_required")],
+    [
+        ("/404", "platform_link_expired"),
+        ("/login", "platform_verification_required"),
+        ("/404?error_code=300031", "platform_note_unavailable"),
+        ("/website-login/error?error_code=300031&error_code=300012", "platform_network_restricted"),
+    ],
 )
 def test_xiaohongshu_unavailable_page_stops_before_retry(
     monkeypatch: pytest.MonkeyPatch, final_path: str, error_code: str,
@@ -421,18 +426,74 @@ def test_xiaohongshu_unavailable_page_stops_before_retry(
     assert browser_calls == 1
 
 
-def test_xiaohongshu_shortlink_uses_public_note_target(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("host", ["xhslink.com", "xhslink.cn"])
+def test_xiaohongshu_shortlink_uses_public_note_target(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
     target = "https://www.xiaohongshu.com/discovery/item/6a9e234f00000000250363b5?xsec_token=public"
 
     class RedirectingOpener:
         def open(self, request, timeout):
-            assert request.full_url == "https://xhslink.com/o/8wvDcEylIRP"
+            assert request.full_url == f"https://{host}/o/8wvDcEylIRP"
             assert timeout == 10
             raise HTTPError(request.full_url, 302, "Found", {"Location": target}, None)
 
     monkeypatch.setattr(resolver, "build_opener", lambda *args: RedirectingOpener())
 
-    assert resolver.resolve_xiaohongshu_shortlink("http://xhslink.com/o/8wvDcEylIRP") == target
+    assert resolver.resolve_xiaohongshu_shortlink(f"http://{host}/o/8wvDcEylIRP") == target
+
+
+def test_xhs_gallery_download_uses_only_ordered_note_items(monkeypatch, tmp_path):
+    page = "https://www.xiaohongshu.com/discovery/item/abc123?type=normal&xsec_token=fixture"
+    cdn = "https://sns-webpic-test.xhscdn.com/"
+    note = {"noteId": "abc123", "type": "normal", "imageCount": 2, "imageList": [
+        {"urlDefault": cdn + "1.jpg", "urlPre": cdn + "1-preview.jpg"},
+        {"infoList": [{"url": cdn + "2.webp"}]},
+    ]}
+    browser = replace(browser_result_with_images(), final_url=page, video_url=cdn+"suggested.mp4", xhs_note=note)
+    monkeypatch.setattr(resolver, "resolve_with_browser", lambda url: browser)
+    monkeypatch.setattr(resolver, "parse_video", Mock(side_effect=AssertionError("not a video")))
+    resolved = resolver.resolve_video(page)
+    assert resolved.info.media_type == "image"
+    assert "xsec_token" not in repr(resolved)
+    assert [img.url for img in resolved.info.images] == [cdn+"1.jpg", cdn+"2.webp"]
+    assert resolved.info.images[0].alternative_urls == [cdn+"1-preview.jpg"]
+    requested = []
+
+    def fetch(url, output, headers, progress_hook):
+        requested.append(url)
+        output.write_bytes(b"\xff\xd8\xff" + url.encode() + b"\xff\xd9")
+
+    monkeypatch.setattr(core, "download_direct_file", fetch)
+    result = resolver.download_resolved_video(resolved, None, tmp_path)
+    assert requested == [cdn+"1.jpg", cdn+"2.webp"]
+    assert len(result.files) == 2
+
+
+@pytest.mark.parametrize("patch", [
+    {"noteId": "abc456"}, {"imageCount": 2}, {"imageList": [{}]},
+    {"imageList": [{"urlDefault": "https://cdn.xhscdn.com.example.com/bad.jpg"}]},
+    {"type": "video"}, {"type": None},
+])
+def test_xhs_missing_media_never_uses_a_cover_or_recommendation(patch):
+    url = "https://www.xiaohongshu.com/explore/abc123"
+    note = {"noteId": "abc123", "type": "normal", "imageList": [{"urlDefault": "https://cdn.xhscdn.com/cover.jpg"}]}
+    browser = replace(browser_result_with_images(), final_url=url, xhs_note={**note, **patch},
+                      video_url="https://cdn.xhscdn.com/recommended.mp4")
+    with pytest.raises(VideoDownloaderError):
+        resolver.resolve_from_browser_result(url, browser)
+
+
+def test_xhs_video_only_uses_current_note_stream_and_backup():
+    page = "https://www.xiaohongshu.com/explore/abc123"
+    url = "https://sns-video.xhscdn.com/clip.mp4"
+    note = {"noteId": "abc123", "type": "video", "imageList": [{"urlDefault": url+".jpg"}],
+            "stream": {"h264": [{"masterUrl": url, "backupUrls": [url+"?backup"]}]}}
+    browser = replace(browser_result_with_images(), final_url=page, xhs_note=note)
+    video = resolver.resolve_from_browser_result(page, browser)
+    assert video.info.media_type == "video"
+    assert video.info.url == url
+    assert video.info.alternative_video_urls == [url+"?backup"]
+    with pytest.raises(VideoDownloaderError):
+        resolver.resolve_from_browser_result("https://www.xiaohongshu.com/explore/abc456", browser)
 
 
 @pytest.mark.parametrize("location", [
@@ -463,17 +524,74 @@ def test_other_urls_do_not_make_shortlink_requests(monkeypatch: pytest.MonkeyPat
     assert resolver.resolve_xiaohongshu_shortlink("https://xhslink.com.example.com/o/123") is None
 
 
+@pytest.mark.parametrize("failure", [None, TimeoutError()])
+def test_xhs_shortlink_not_reopened_if_target_unverified(monkeypatch, failure):
+    opener = Mock()
+    if failure:
+        opener.open.side_effect = failure
+    else:
+        opener.open.side_effect = HTTPError("https://xhslink.cn/o/fixture", 302, "Found",
+                                          {"Location": "https://www.xiaohongshu.com/login"}, None)
+    monkeypatch.setattr(resolver, "build_opener", lambda *args: opener)
+    monkeypatch.setattr(resolver, "resolve_with_browser", Mock(side_effect=AssertionError("unexpected second visit")))
+    monkeypatch.setattr(resolver, "parse_video", Mock(side_effect=AssertionError("no confirmed target")))
+    with pytest.raises(VideoDownloaderError) as error:
+        resolver.resolve_video("https://xhslink.cn/o/fixture")
+    assert error.value.code == ("network_timeout" if failure else "unverified_media")
+    assert opener.open.call_count == 1
+
+
 def test_xiaohongshu_shortlink_parses_expanded_note(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_agent import server
+
     shortlink = "https://xhslink.com/o/example"
-    target = "https://www.xiaohongshu.com/discovery/item/6a9e234f00000000250363b5"
-    info = object()
+    clean = "https://www.xiaohongshu.com/discovery/item/abc123"
+    target = clean + "?type=video&xsec_token=private-value#fixture"
+    info = core.make_direct_video_info(url=target, webpage_url=target, title="fixture", video_id="abc123")
     monkeypatch.setattr(resolver, "resolve_xiaohongshu_shortlink", lambda url: target if url == shortlink else None)
     monkeypatch.setattr(resolver, "parse_video", lambda url: info if url == target else None)
 
     resolved = resolver.resolve_video(shortlink)
 
-    assert resolved.info is info
+    assert resolved.info.url == target
+    assert resolved.info.webpage_url == clean
     assert resolved.source == "yt-dlp"
+    task = server.AgentTask(id="xhs", text=target, resolved=resolved)
+    monkeypatch.setitem(server.state.tasks, task.id, task)
+    assert "private-value" not in repr(server.task_payload(task))
+
+
+@pytest.mark.parametrize("video_id, page_id", [(None, "abc"), ("def", "abc"), ("abc", "def")])
+def test_xhs_never_accepts_unverified_video_result(monkeypatch, video_id, page_id):
+    url = "https://www.xiaohongshu.com/explore/abc?type=video"
+    info = core.make_direct_video_info(url=url, webpage_url="https://www.xiaohongshu.com/explore/" + page_id,
+                                       title="fixture", video_id=video_id)
+    monkeypatch.setattr(resolver, "parse_video", lambda url: info)
+    with pytest.raises(VideoDownloaderError) as error:
+        resolver.resolve_video(url)
+    assert error.value.code == "unverified_media"
+
+
+def test_xhs_no_type_empty_page_not_visited_twice(monkeypatch):
+    url = "https://www.xiaohongshu.com/explore/abc"
+    load = Mock(return_value=BrowserResolveResult(url, url, "", None, None, None, None))
+    monkeypatch.setattr(resolver, "resolve_with_browser", load)
+    monkeypatch.setattr(resolver, "parse_video", Mock(side_effect=AssertionError("untyped note")))
+    with pytest.raises(VideoDownloaderError) as error:
+        resolver.resolve_video(url)
+    assert error.value.code == "unverified_media"
+    load.assert_called_once_with(url)
+
+
+def test_xhs_login_dialog_wins_over_note_data(monkeypatch):
+    url = "https://www.xiaohongshu.com/explore/abc"
+    page = BrowserResolveResult(url, url, "", None, None, None, None, xhs_login_required=True,
+                                xhs_note={"noteId": "abc", "type": "normal", "imageList": [
+                                    {"url": "https://cdn.xhscdn.com/one.jpg"}]})
+    monkeypatch.setattr(resolver, "resolve_with_browser", lambda url: page)
+    with pytest.raises(VideoDownloaderError) as error:
+        resolver.resolve_video(url)
+    assert error.value.code == "platform_verification_required"
 
 
 def test_tiktok_photo_uses_current_slides_not_network_video(monkeypatch: pytest.MonkeyPatch) -> None:

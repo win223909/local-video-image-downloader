@@ -14,6 +14,14 @@ def test_extract_url_from_share_text() -> None:
     assert extract_url_from_text(text) == "https://example.com/video/123/"
 
 
+def test_extract_url_from_escaped_share_text() -> None:
+    text = r"公开笔记 https\://xhslink.com/o/example?arg=a%3Ab&item=2，另见 https://example.com/"
+    assert extract_url_from_text(text) == "https://xhslink.com/o/example?arg=a%3Ab&item=2"
+    assert extract_url_from_text(r"http\://example.org/note") == "http://example.org/note"
+    with pytest.raises(VideoDownloaderError):
+        extract_url_from_text(r"file\:///example.txt")
+
+
 def test_extract_url_rejects_empty_text() -> None:
     try:
         extract_url_from_text("  ")

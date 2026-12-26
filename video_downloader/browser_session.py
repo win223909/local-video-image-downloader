@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from uuid import uuid4
 from typing import Any
@@ -39,6 +41,8 @@ class BrowserResolveResult:
     douyin_detail_items: list[dict[str, Any]] = field(default_factory=list)
     tiktok_image_urls: list[str] = field(default_factory=list)
     tiktok_item: dict[str, Any] | None = None
+    xhs_note: dict[str, Any] | None = None
+    xhs_login_required: bool = False
     post_image_urls: list[str] = field(default_factory=list)
     post_media_type: int | None = None
     post_has_video: bool = False
@@ -49,6 +53,41 @@ class BrowserResolveResult:
     blocked_reason: str | None = None
 
 
+def _xhs_browser(playwright: Any) -> Any:
+    # Select the installed engine before navigating. Never retry a denied page in another browser.
+    if sys.platform == "darwin" and Path(playwright.webkit.executable_path).is_file():
+        return playwright.webkit
+    return playwright.chromium
+
+
+def _xhs_guest_view(page: Any, requested_url: str) -> bool:
+    """Only dismiss the optional recommendations prompt via its own close control."""
+    current = urlparse(page.url)
+    if current.scheme != "https" or current.netloc not in {"www.xiaohongshu.com", "xiaohongshu.com"}:
+        return False
+    match = re.fullmatch(r"/(?:explore|discovery/item)/([a-fA-F0-9]+)/?", current.path)
+    if not match or match[1] != urlparse(requested_url).path.rstrip("/").split("/")[-1]:
+        return False
+    prompt = page.locator(".login-modal:visible")
+    if not prompt.count():
+        return True
+    if prompt.count() != 1 or page.locator(".captcha-container:visible").count():
+        return False
+    text = prompt.inner_text(timeout=1200).strip()
+    close = prompt.locator(".close-button:visible")
+    if (not text.startswith("登录后推荐更懂你的笔记") or close.count() != 1
+            or re.search(r"登录后(?:才能|可|继续)?(?:查看|浏览|阅读)|请先登录|安全验证", text)):
+        return False
+    close.click(timeout=1800)
+    prompt.wait_for(state="hidden", timeout=2000)
+    page.locator("#noteContainer .swiper-slide-active img:visible, #noteContainer video:visible").first.wait_for(
+        state="visible", timeout=2500,
+    )
+    # Let any follow-up navigation or mandatory dialog settle before reading the note.
+    page.wait_for_timeout(1000)
+    return not prompt.count() and page.locator("#noteContainer:visible").count() == 1
+
+
 def resolve_with_browser(url: str, timeout_ms: int = 18000) -> BrowserResolveResult:
     try:
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -56,25 +95,30 @@ def resolve_with_browser(url: str, timeout_ms: int = 18000) -> BrowserResolveRes
     except Exception as exc:
         raise RuntimeError("后台浏览器依赖尚未安装，请先运行 python -m playwright install chromium。") from exc
 
-    RUNTIME_DIR.mkdir(exist_ok=True)
-    BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    prune_exported_cookie_files()
-
     media_urls: list[str] = []
     media_headers: dict[str, dict[str, str]] = {}
     douyin_detail_items: list[dict[str, Any]] = []
     blocked_reason: str | None = None
 
-    with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=str(BROWSER_PROFILE_DIR),
-            headless=True,
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            viewport={"width": 1280, "height": 900},
-            user_agent=BROWSER_USER_AGENT,
-        )
+    is_xhs = urlparse(url).hostname in {"www.xiaohongshu.com", "xiaohongshu.com"}
+    with sync_playwright() as p, ExitStack() as stack:
+        if is_xhs:
+            # Note media uses only public CDN URLs, never a shared profile or cookie export.
+            browser = stack.enter_context(_xhs_browser(p).launch(headless=True))
+            context = stack.enter_context(browser.new_context(locale="zh-CN"))
+        else:
+            RUNTIME_DIR.mkdir(exist_ok=True)
+            BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            TEMP_DIR.mkdir(parents=True, exist_ok=True)
+            prune_exported_cookie_files()
+            context = stack.enter_context(p.chromium.launch_persistent_context(
+                user_data_dir=str(BROWSER_PROFILE_DIR),
+                headless=True,
+                locale="zh-CN",
+                timezone_id="Asia/Shanghai",
+                viewport={"width": 1280, "height": 900},
+                user_agent=BROWSER_USER_AGENT,
+            ))
         page = context.new_page()
 
         def on_response(response: Any) -> None:
@@ -103,7 +147,9 @@ def resolve_with_browser(url: str, timeout_ms: int = 18000) -> BrowserResolveRes
                     media_urls.append(response_url)
                     media_headers[response_url] = sanitize_headers(response.request.headers)
 
-        page.on("response", on_response)
+        guest_view = True
+        if not is_xhs:
+            page.on("response", on_response)
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:
@@ -111,6 +157,15 @@ def resolve_with_browser(url: str, timeout_ms: int = 18000) -> BrowserResolveRes
             except PlaywrightTimeoutError:
                 pass
             page.wait_for_timeout(2500)
+            if is_xhs:
+                # Wait on the same document for hydration or a redirect, not a second visit.
+                page.wait_for_function("""() => {
+                    const id = location.pathname.match(/^\\/(?:explore|discovery\\/item)\\/([a-f0-9]+)\\/?$/i)?.[1];
+                    const note = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id]?.note;
+                    return !id || note?.type || document.querySelector('.login-modal, .captcha-container');
+                }""", timeout=min(5000, timeout_ms))
+                guest_view = False
+                guest_view = _xhs_guest_view(page, url)
         except PlaywrightTimeoutError:
             blocked_reason = "页面加载超时"
         except Exception as exc:
@@ -125,6 +180,19 @@ def resolve_with_browser(url: str, timeout_ms: int = 18000) -> BrowserResolveRes
                 const uniq = (items) => Array.from(new Set(items.filter(isRemote)));
                 const isInstagram = /(^|\\.)instagram\\.com$/i.test(location.hostname);
                 const isDouyin = /(^|\\.)douyin\\.com$/i.test(location.hostname);
+                const xhsId = /(^|\\.)xiaohongshu\\.com$/i.test(location.hostname) &&
+                    location.pathname.match(/^\\/(?:explore|discovery\\/item)\\/([a-f0-9]+)\\/?$/i)?.[1];
+                const note = xhsId && window.__INITIAL_STATE__?.note?.noteDetailMap?.[xhsId]?.note;
+                const xhsLoginRequired = Boolean(xhsId && Array.from(document.querySelectorAll(
+                    '.login-modal, .captcha-container, [role="dialog"]'
+                )).some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' &&
+                    (el.matches('.login-modal, .captcha-container') ||
+                     /登录|验证|sign in|log in/i.test(el.innerText.replace(/登录后评论/g, '')))));
+                const xhsNote = note && !xhsLoginRequired && (!note.noteId || note.noteId === xhsId) ? {
+                    noteId: xhsId, type: note.type, title: note.title, desc: note.desc,
+                    nickname: note.user?.nickname, imageList: note.imageList,
+                    imageCount: note.imageCount, stream: note.video?.media?.stream,
+                } : null;
                 const douyinImageUrls = isDouyin ? uniq(Array.from(document.querySelectorAll('.dySwiperSlide')).map((slide) =>
                     Array.from(slide.querySelectorAll('img')).map((img) => img.currentSrc || img.src).find(isRemote)
                 )) : [];
@@ -238,6 +306,8 @@ def resolve_with_browser(url: str, timeout_ms: int = 18000) -> BrowserResolveRes
                     douyinImageUrls,
                     tiktokImageUrls,
                     tiktokItem,
+                    xhsNote,
+                    xhsLoginRequired,
                     postImageUrls: uniq(postImageUrls),
                     postMediaType: structuredPost?.media_type ?? null,
                     postHasVideo: postItems.some((item) => item.media_type === 2),
@@ -249,8 +319,7 @@ def resolve_with_browser(url: str, timeout_ms: int = 18000) -> BrowserResolveRes
             }"""
         )
         final_url = page.url
-        cookie_file = export_cookies(context.cookies(), url)
-        context.close()
+        cookie_file = None if is_xhs else export_cookies(context.cookies(), url)
 
     video_url, video_url_source = first_remote_candidate(
         ("post", data.get("postVideo")),
@@ -274,6 +343,8 @@ def resolve_with_browser(url: str, timeout_ms: int = 18000) -> BrowserResolveRes
         douyin_detail_items=douyin_detail_items,
         tiktok_image_urls=data.get("tiktokImageUrls") or [],
         tiktok_item=data.get("tiktokItem"),
+        xhs_note=data.get("xhsNote") if guest_view else None,
+        xhs_login_required=not guest_view or data.get("xhsLoginRequired", False),
         post_image_urls=data.get("postImageUrls") or [],
         post_media_type=data.get("postMediaType"),
         post_has_video=bool(data.get("postHasVideo")),
@@ -315,7 +386,7 @@ def douyin_detail_from_response(response: Any) -> dict[str, Any] | None:
         detail["author"] = {"nickname": author.get("nickname")}
     video = item.get("video")
     if isinstance(video, dict):
-        video_fields = ("play_addr", "cover", "origin_cover", "dynamic_cover", "duration", "width", "height")
+        video_fields = ("play_addr", "bit_rate", "cover", "origin_cover", "dynamic_cover", "duration", "width", "height")
         detail["video"] = {key: video[key] for key in video_fields if key in video}
     return detail
 

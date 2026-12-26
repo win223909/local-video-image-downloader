@@ -6,7 +6,7 @@ import re
 import ssl
 from typing import Any
 from urllib.request import Request, urlopen
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from video_downloader.browser_session import BrowserResolveResult, default_http_headers
 
@@ -107,7 +107,8 @@ def share_info_from_item(item: dict[str, Any], final_url: str) -> DouyinShareInf
     image_post = is_image_post(item, final_url, image_urls=image_urls)
     if image_post and not image_urls:
         return None
-    play_candidates = [] if image_post else collect_urls_from_values([video.get("play_addr")])
+    streams = {} if image_post else playback_streams(video)
+    play_candidates = list(streams)
     play_url = None if image_post else preferred_play_addr(play_candidates, final_url)
     if not play_url and not image_urls:
         return None
@@ -132,8 +133,8 @@ def share_info_from_item(item: dict[str, Any], final_url: str) -> DouyinShareInf
         image_urls=image_urls,
         thumbnail_url=thumbnail_url,
         duration=int(duration) if isinstance(duration, (int, float)) else None,
-        width=as_int(video.get("width")),
-        height=as_int(video.get("height")),
+        width=streams[play_url][0] if play_url else None,
+        height=streams[play_url][1] if play_url else None,
         http_headers={
             **default_http_headers(final_url or webpage_url),
             "User-Agent": MOBILE_USER_AGENT,
@@ -234,6 +235,29 @@ def first_url(value: Any) -> str | None:
     if isinstance(url, str) and url.startswith(("http://", "https://")):
         return url
     return None
+
+
+def playback_ratio(url: str) -> int | None:
+    value = parse_qs(urlparse(url).query).get("ratio", [""])[0]
+    return int(value[:-1]) if re.fullmatch(r"\d{3,4}p", value) else None
+
+
+def playback_streams(video: dict[str, Any]) -> dict[str, tuple[int | None, int | None]]:
+    # The post dimensions describe the upload, not necessarily the public rendition.
+    addresses = [video.get("play_addr")]
+    rates = video.get("bit_rate")
+    if isinstance(rates, list):
+        addresses.extend(rate.get("play_addr") for rate in rates if isinstance(rate, dict))
+    streams = {}
+    for address in addresses:
+        width = as_int(address.get("width")) if isinstance(address, dict) else None
+        height = as_int(address.get("height")) if isinstance(address, dict) else None
+        for url in collect_urls_from_values([address]):
+            ratio = playback_ratio(url)
+            size = min(width or 0, height or 0)
+            dimensions = (width, height) if size > 0 and ratio in (None, size) else (None, None)
+            streams[url] = (ratio or size, dimensions)
+    return {url: dims for url, (_, dims) in sorted(streams.items(), key=lambda item: -item[1][0])}
 
 
 def preferred_play_addr(value: Any, referer: str | None) -> str | None:

@@ -8,7 +8,7 @@ import re
 import ssl
 from typing import Callable
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, Request
 
 import certifi
@@ -31,7 +31,7 @@ from video_downloader.core import (
     parse_video,
     validated_tiktok_info,
 )
-from video_downloader.platforms import douyin
+from video_downloader.platforms import douyin, xiaohongshu
 
 
 StatusHook = Callable[[str], None]
@@ -60,9 +60,16 @@ def resolve_video(text: str, status_hook: StatusHook | None = None) -> ResolvedV
     if status_hook:
         status_hook("正在解析视频...")
 
-    shortlink_target = resolve_xiaohongshu_shortlink(url)
-    if shortlink_target:
+    if urlsplit(url).netloc.lower() in xiaohongshu.SHORT_HOSTS:
+        shortlink_target = resolve_xiaohongshu_shortlink(url)
+        if not shortlink_target:
+            raise VideoDownloaderError(
+                "小红书短链未能定位到笔记，请重新分享或粘贴完整笔记地址。",
+                code="unverified_media",
+            )
         url = shortlink_target
+    if is_xiaohongshu_url(url):
+        return resolve_xiaohongshu(url, status_hook)
 
     direct_image = resolve_direct_image_url(url)
     if direct_image:
@@ -86,6 +93,25 @@ def resolve_video(text: str, status_hook: StatusHook | None = None) -> ResolvedV
     return resolve_browser_fallback(url, status_hook)
 
 
+def resolve_xiaohongshu(url: str, status_hook: StatusHook | None) -> ResolvedVideo:
+    expected = xiaohongshu.note_id(url)
+    if not expected:
+        raise VideoDownloaderError("小红书没有返回目标笔记，请重新复制完整的公开笔记链接。", code="unverified_media")
+    # Only known videos benefit from yt-dlp's format selection. Untyped notes can be galleries.
+    if parse_qs(urlsplit(url).query).get("type") == ["video"]:
+        try:
+            info = parse_video(url)
+        except VideoDownloaderError as exc:
+            if exc.code in {"cookies_required", "login_required", "platform_verification_required", "geo_restricted"}:
+                raise public_error(exc, url)
+        else:
+            if info.video_id != expected or xiaohongshu.note_id(info.webpage_url) != expected:
+                raise VideoDownloaderError("小红书没有返回目标笔记，请重新复制完整的公开笔记链接。", code="unverified_media")
+            # Keep the original request URL internal for yt-dlp; expose only the clean post link.
+            return ResolvedVideo(info=replace(info, webpage_url=xiaohongshu.public_url(url)), source="yt-dlp")
+    return resolve_browser_fallback(url, status_hook)
+
+
 def resolve_browser_fallback(url: str, status_hook: StatusHook | None = None) -> ResolvedVideo:
     if status_hook:
         status_hook("正在解析视频...")
@@ -106,19 +132,6 @@ def resolve_browser_fallback(url: str, status_hook: StatusHook | None = None) ->
                 cookie_files.append(browser_result.cookie_file)
                 if tiktok_post_id(browser_result.final_url) != tiktok_post_id(photo_document):
                     raise VideoDownloaderError("TikTok 没有返回该图文的完整图片资源，请重新复制链接后再试。", code="incomplete_gallery")
-        if is_xiaohongshu_url(url):
-            access_error = xiaohongshu_access_error(browser_result)
-            if access_error:
-                raise access_error
-            if not browser_result.video_url and not browser_result.image_urls:
-                if status_hook:
-                    status_hook("正在重新读取公开页面...")
-                browser_result = resolve_with_browser(url, timeout_ms=26000)
-                cookie_files.append(browser_result.cookie_file)
-                access_error = xiaohongshu_access_error(browser_result)
-                if access_error:
-                    raise access_error
-
         resolved = resolve_from_browser_result(url, browser_result)
         retained_cookie_file = resolved.cookie_file
         return resolved
@@ -130,6 +143,12 @@ def resolve_browser_fallback(url: str, status_hook: StatusHook | None = None) ->
 
 def resolve_from_browser_result(url: str, browser_result: BrowserResolveResult) -> ResolvedVideo:
     cookie_file = browser_result.cookie_file
+    if is_xiaohongshu_url(url) or is_xiaohongshu_url(browser_result.final_url):
+        access_error = xiaohongshu_access_error(browser_result)
+        if access_error:
+            raise access_error
+        info = xiaohongshu.note_info(url, browser_result)
+        return ResolvedVideo(info=info, source="xiaohongshu-note")
     if douyin.is_douyin_url(url) and browser_result.douyin_image_urls:
         image_result = direct_browser_image_fallback(url, browser_result)
         if image_result:
@@ -246,11 +265,10 @@ def make_douyin_resolved_video(url: str, share_info: douyin.DouyinShareInfo) -> 
         )
         return ResolvedVideo(info=info, source="douyin-share")
 
-    resolution = (
-        f"{share_info.width}x{share_info.height}"
-        if share_info.width and share_info.height
-        else "自动最高"
-    )
+    ratio = douyin.playback_ratio(share_info.play_url or "")
+    resolution = f"{ratio}p" if ratio else "未知分辨率"
+    if share_info.width and share_info.height:
+        resolution = f"{share_info.width}x{share_info.height}"
     info = make_direct_video_info(
         url=share_info.play_url or "",
         webpage_url=share_info.webpage_url,
@@ -549,7 +567,7 @@ def download_resolved_video(
     cookie_file = resolved.info.cookie_file or (str(resolved.cookie_file) if resolved.cookie_file else None)
     cookies = CookieOptions(cookie_file=cookie_file) if cookie_file else CookieOptions()
 
-    if resolved.source == "douyin-share":
+    if resolved.source in {"douyin-share", "xiaohongshu-note"}:
         return download_direct_video(
             info=resolved.info,
             output_dir=output_dir,
@@ -859,7 +877,7 @@ def dedupe_urls(urls: list[str]) -> list[str]:
 
 def is_xiaohongshu_url(url: str) -> bool:
     host = urlparse(url).netloc.lower()
-    return host in {"xhslink.com", "www.xhslink.com", "xiaohongshu.com", "www.xiaohongshu.com"} or host.endswith(".xiaohongshu.com")
+    return host in xiaohongshu.SHORT_HOSTS or host == "xiaohongshu.com" or host.endswith(".xiaohongshu.com")
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -869,7 +887,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 def resolve_xiaohongshu_shortlink(url: str) -> str | None:
     parsed = urlsplit(url)
-    if parsed.netloc.lower() not in {"xhslink.com", "www.xhslink.com"}:
+    if parsed.netloc.lower() not in xiaohongshu.SHORT_HOSTS:
         return None
     if not re.fullmatch(r"/o/[A-Za-z0-9]+/?", parsed.path):
         return None
@@ -884,7 +902,9 @@ def resolve_xiaohongshu_shortlink(url: str) -> str | None:
     except HTTPError as exc:
         location = exc.headers.get("Location") if 300 <= exc.code < 400 else None
         exc.close()
-    except (OSError, ValueError):
+    except OSError as exc:
+        raise VideoDownloaderError("网络超时，请稍后重试。", code="network_timeout") from exc
+    except ValueError:
         return None
 
     if not location:
@@ -917,17 +937,30 @@ def is_tiktok_video_url(url: str) -> bool:
 
 
 def xiaohongshu_access_error(result: BrowserResolveResult) -> VideoDownloaderError | None:
-    path = urlparse(result.final_url).path.rstrip("/")
-    if path == "/404":
+    final = urlsplit(result.final_url)
+    path = final.path.rstrip("/")
+    codes = parse_qs(final.query).get("error_code", [])
+    if "300012" in codes and "300031" in codes:
+        return VideoDownloaderError(
+            "小红书提示笔记暂时无法浏览，且当前网络访问受限。请稍后在浏览器中确认。",
+            code="platform_network_restricted",
+        )
+    if "300012" in codes:
+        return VideoDownloaderError("小红书限制了当前网络的访问，请稍后在小红书确认笔记可以公开浏览。", code="platform_network_restricted")
+    if "300031" in codes:
+        return VideoDownloaderError("小红书提示当前笔记暂时无法浏览，请在小红书确认后重新分享。", code="platform_note_unavailable")
+    if path == "/404" or path.startswith("/404/"):
         return VideoDownloaderError(
             "小红书没有返回目标笔记，链接可能已失效或缺少分享参数；请重新复制完整的公开笔记链接。",
             code="platform_link_expired",
         )
-    if path in {"/login", "/website-login/error"}:
+    if result.xhs_login_required or path in {"/login", "/website-login/error"}:
         return VideoDownloaderError(
             "小红书要求登录或验证，当前无法解析该链接。",
             code="platform_verification_required",
         )
+    if result.blocked_reason == "页面加载超时" and not result.xhs_note:
+        return VideoDownloaderError("网络超时，请稍后重试。", code="network_timeout")
     return None
 
 

@@ -120,6 +120,8 @@ pip install -r requirements.txt
 python -m playwright install chromium
 ```
 
+On macOS, public Xiaohongshu notes prefer an isolated Playwright WebKit browser without accessing Safari sessions. If an older updater did not install WebKit, rerun the new macOS installer or run `python -m playwright install webkit` in the Agent's virtual environment.
+
 Windows PowerShell:
 
 ```powershell

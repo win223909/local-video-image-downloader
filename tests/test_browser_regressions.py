@@ -67,6 +67,9 @@ def open_fixture(browser, task, width, *, url="http://127.0.0.1:17890/", languag
         elif path == "/api/tasks/fixture/cancel":
             state["task"]["status"] = "cancelled"
             data = state["task"]
+        elif path == "/api/tasks/fixture/convert/iphone" and route.request.method == "POST":
+            state["task"].update(status="converting", stage="convert", error=None)
+            data = {"task_id": "fixture"}
         elif path == "/api/tasks/history":
             data = {"cleared": 1}
             state["task"] = None
@@ -159,6 +162,90 @@ def test_polling_preserves_preview_and_format_and_stop(browser, width):
         context.close()
 
 
+@pytest.mark.parametrize("status", ["cancelled", "failed"])
+def test_download_conversion_can_retry_after_stop_or_failure_and_reload(browser, status):
+    task = task_fixture("completed")
+    task["result"]["file_items"] = [
+        {"name": "cover.jpg", "index": 0},
+        {"name": "clip.mp4", "index": 1, "can_convert_iphone": True},
+    ]
+    context, page, state, requests, errors = open_fixture(browser, task, 390)
+    try:
+        convert = page.locator(".convert-iphone-button")
+        stop = page.locator("#stopDownloadButton")
+        convert.click()
+        stop.wait_for()
+        assert convert.is_disabled()
+        if status == "cancelled":
+            stop.click()
+            expected = "转换已停止。"
+        else:
+            expected = "转换失败，请稍后重试。"
+            state["task"].update(status="failed", error=expected)
+        stop.wait_for(state="hidden")
+        assert page.locator("#progressText").inner_text() == expected
+        assert convert.is_enabled()
+
+        page.reload()
+        convert.wait_for()
+        assert page.locator("#downloadResult").is_visible()
+        assert page.locator("#progressText").inner_text() == expected
+        with page.expect_request("**/api/tasks/fixture/convert/iphone") as retry:
+            convert.click()
+        assert retry.value.post_data_json == {"file_index": 1}
+        stop.wait_for()
+        assert requests.count(("POST", "/api/tasks/fixture/convert/iphone")) == 2
+        assert convert.is_disabled()
+        assert not errors
+    finally:
+        context.close()
+
+
+def test_failed_conversion_restores_legacy_file_list(browser):
+    task = task_fixture("failed")
+    task.update(stage="convert", result={"files": ["Fixture folder/clip.mp4"]})
+    context, page, state, requests, errors = open_fixture(browser, task, 390)
+    try:
+        assert page.locator("#downloadResult .result-file-name").inner_text() == "clip.mp4"
+        assert page.locator(".convert-iphone-button").count() == 0
+        assert not errors
+    finally:
+        context.close()
+
+
+def test_local_conversion_failure_overrides_stale_progress(browser):
+    task = task_fixture("converting", local=True)
+    task["result"]["file_items"] = [{"name": "clip.mp4", "path": "Fixture folder/clip.mp4"}]
+    task["progress"]["text"] = "正在本机转换为 iPhone 相册格式..."
+    context, page, state, requests, errors = open_fixture(browser, task, 390, language="en")
+    try:
+        stop = page.locator("#stopLocalConversionButton")
+        progress = page.locator("#localConversionProgressText")
+        stop.wait_for()
+        assert progress.inner_text() == "Converting locally for iPhone Photos..."
+        state["task"].update(status="failed", error="当前文件不是可转换的视频文件。", message=task["progress"]["text"])
+        stop.wait_for(state="hidden")
+        assert progress.inner_text() == "This file is not a convertible video."
+        assert page.locator("#startLocalConversionButton").is_enabled()
+        assert page.locator("#localConversionResult").is_hidden()
+        page.locator("#languageToggle").click()
+        assert progress.inner_text() == "当前文件不是可转换的视频文件。"
+
+        del state["task"]["error"]
+        page.reload()
+        progress.wait_for()
+        assert progress.inner_text() == "Conversion failed. Try again later."
+
+        state["task"]["message"] = "<b>Fixture failure</b>"
+        page.reload()
+        progress.wait_for()
+        assert progress.inner_text() == "<b>Fixture failure</b>"
+        assert progress.locator("b").count() == 0
+        assert not errors
+    finally:
+        context.close()
+
+
 def test_refresh_restores_local_conversion_stop_button(browser):
     context, page, state, requests, errors = open_fixture(browser, task_fixture("converting", local=True), 390)
     try:
@@ -167,6 +254,7 @@ def test_refresh_restores_local_conversion_stop_button(browser):
         page.wait_for_selector("#stopLocalConversionButton")
         page.locator("#stopLocalConversionButton").click()
         page.wait_for_function("localConversionTask?.status === 'cancelled'")
+        assert page.locator("#localConversionProgressText").inner_text() == "转换已停止。"
         assert ("POST", "/api/tasks/fixture/cancel") in requests
         assert not any(path == "/fixture-media.mp4" for _, path in requests)
         assert not errors
@@ -193,6 +281,148 @@ def test_switching_workspace_pauses_preview_without_losing_task(browser):
         assert not errors
     finally:
         context.close()
+
+
+def test_xhs_browser_reads_only_current_public_note(browser):
+    source = ast.parse((ROOT / "video_downloader/browser_session.py").read_text())
+    expression = next(node.args[0].value for node in ast.walk(source)
+                      if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                      and node.func.attr == "evaluate" and isinstance(node.args[0], ast.Constant))
+    page = browser.new_page()
+    try:
+        page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<body></body>"))
+        page.goto("https://www.xiaohongshu.com/discovery/item/abc123?type=normal")
+        desired = {"noteId": "abc123", "type": "normal", "imageList": [{"url": "https://cdn.xhscdn.com/one.jpg"}]}
+        notes = {"abc456": {"note": {"noteId": "abc456", "type": "video"}}, "abc123": {"note": desired}}
+        page.evaluate("notes => window.__INITIAL_STATE__ = {note: {noteDetailMap: notes}}", notes)
+        extracted = page.evaluate(expression)["xhsNote"]
+        assert {key: extracted[key] for key in desired} == desired
+        assert not extracted.get("stream")
+        page.set_content('<div role="dialog"><div id="noteContainer">公开笔记</div>登录后评论</div>')
+        assert page.evaluate(expression)["xhsNote"]["imageList"] == desired["imageList"]
+        page.set_content('<div role="dialog">登录后才能查看笔记</div>')
+        assert page.evaluate(expression)["xhsNote"] is None
+        page.set_content("<body></body>")
+        page.evaluate("""() => {
+            const modal = document.createElement('div');
+            modal.className = 'login-modal';
+            modal.textContent = '登录';
+            document.body.appendChild(modal);
+        }""")
+        assert page.evaluate(expression)["xhsLoginRequired"]
+        assert page.evaluate(expression)["xhsNote"] is None
+        page.evaluate("document.querySelector('.login-modal').hidden = true")
+        assert not page.evaluate(expression)["xhsLoginRequired"]
+        page.evaluate("window.__INITIAL_STATE__.note.noteDetailMap.abc123.note.noteId = 'abc456'")
+        assert page.evaluate(expression)["xhsNote"] is None
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("case", ["late", "restricted", "timeout", "guest", "second_gate"])
+def test_xhs_isolated_navigation(case, monkeypatch, tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    from video_downloader import browser_session, resolver
+
+    url = "https://www.xiaohongshu.com/explore/abc123"
+    visits = []
+    original = playwright.Browser.new_context
+
+    def route(request):
+        if request.request.resource_type != "document":
+            request.abort()
+            return
+        visits.append(request.request.url)
+        html = '<!doctype html><meta charset="utf-8"><body>Fixture'
+        if case in ("guest", "second_gate"):
+            html += """<div id="noteContainer" role="dialog">
+                <div class="swiper-slide-active"><img width="50" height="60"></div>登录后评论
+            </div>
+            <div class="login-modal">登录后推荐更懂你的笔记
+                <button class="close-button" onclick="this.parentNode.remove()">关闭</button>
+            </div>
+            <script>
+                window.__INITIAL_STATE__ = {note:{noteDetailMap:{abc123:{
+                    note:{noteId:"abc123", type:"normal", imageList:[{url:"https://cdn.xhscdn.com/one.jpg"}]}
+                }}}};
+            </script>"""
+            if case == "second_gate":
+                html += """<script>document.querySelector('.close-button').addEventListener('click', () =>
+                    setTimeout(() => document.body.insertAdjacentHTML('beforeend',
+                    '<div class="captcha-container">安全验证</div>'), 120));</script>"""
+        elif case == "late":
+            html += """<script>
+                setTimeout(() => window.__INITIAL_STATE__ = {note:{noteDetailMap:{abc123:{
+                    note:{noteId:"abc123", type:"normal", imageList:[{url:"https://cdn.xhscdn.com/one.jpg"}]}
+                }}}}, 3400);
+            </script>"""
+        elif case == "restricted" and request.request.url == url:
+            html += """<script>setTimeout(() => location.replace(
+                '/website-login/error?error_code=300031&error_code=300012'), 150)</script>"""
+        request.fulfill(content_type="text/html", body=html + "</body>")
+
+    def isolated(browser, **options):
+        context = original(browser, **options)
+        context.route("**/*", route)
+        return context
+
+    monkeypatch.setattr(playwright.Browser, "new_context", isolated)
+    monkeypatch.setattr(playwright.BrowserType, "launch_persistent_context", lambda *a, **kw: pytest.fail("persistent profile"))
+    monkeypatch.setattr(browser_session, "export_cookies", lambda *a: pytest.fail("cookie export"))
+    monkeypatch.setattr(browser_session, "BROWSER_PROFILE_DIR", tmp_path / "profile")
+    try:
+        result = browser_session.resolve_with_browser(url, timeout_ms=1400 if case == "timeout" else 7000)
+    except playwright.Error as error:
+        if "Executable doesn't exist" in str(error):
+            pytest.skip("Playwright Chromium is not installed")
+        raise
+    assert visits.count(url) == 1
+    assert result.cookie_file is None and not (tmp_path / "profile").exists()
+    if case in ("late", "guest"):
+        resolved = resolver.resolve_from_browser_result(url, result)
+        assert [item.url for item in resolved.info.images] == ["https://cdn.xhscdn.com/one.jpg"]
+    else:
+        with pytest.raises(resolver.VideoDownloaderError) as error:
+            resolver.resolve_from_browser_result(url, result)
+        assert error.value.code == {
+            "timeout": "network_timeout", "restricted": "platform_network_restricted",
+            "second_gate": "platform_verification_required",
+        }[case]
+
+
+def test_xhs_guest_prompt_never_clicks_mandatory_or_unrelated_controls(browser):
+    from video_downloader.browser_session import _xhs_guest_view
+    url = "https://www.xiaohongshu.com/explore/abc123"
+    page = browser.new_page()
+    try:
+        page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<body></body>"))
+        page.goto(url)
+        optional = "登录后推荐更懂你的笔记"
+        for requested, text, extra in [
+            (url, "请先登录后查看", ""),
+            (url, optional + " 登录后才能查看", ""),
+            (url, optional, '<div class="captcha-container">验证</div>'),
+            (url + "4", optional, ""),
+        ]:
+            page.set_content(f"""<div class="login-modal">{text}
+                <button class="close-button" onclick="this.remove()">关闭</button></div>{extra}""")
+            assert not _xhs_guest_view(page, requested)
+            assert page.locator(".close-button").is_visible()
+    finally:
+        page.close()
+
+
+def test_xhs_engine_choice_before_navigation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from video_downloader import browser_session
+    binary = tmp_path / "webkit"
+    engines = SimpleNamespace(webkit=SimpleNamespace(executable_path=str(binary)), chromium=object())
+    monkeypatch.setattr(browser_session.sys, "platform", "darwin")
+    assert browser_session._xhs_browser(engines) is engines.chromium
+    binary.touch()
+    assert browser_session._xhs_browser(engines) is engines.webkit
+    monkeypatch.setattr(browser_session.sys, "platform", "win32")
+    assert browser_session._xhs_browser(engines) is engines.chromium
 
 
 def test_instagram_structured_post_ignores_recommendations(browser):

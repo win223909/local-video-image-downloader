@@ -120,6 +120,8 @@ pip install -r requirements.txt
 python -m playwright install chromium
 ```
 
+macOS 上解析小红书公开笔记时优先使用独立的 Playwright WebKit，不读取 Safari 会话。旧版在线升级后若缺少该组件，可重新运行新版 macOS 安装器，或在助手的虚拟环境中执行 `python -m playwright install webkit`。
+
 Windows PowerShell：
 
 ```powershell

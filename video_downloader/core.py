@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from http.client import HTTPException
 import os
 import json
 from pathlib import Path
@@ -23,7 +24,7 @@ from yt_dlp.postprocessor import PostProcessor
 
 
 OUTPUT_TEMPLATE = "%(title).200B [%(id)s].%(ext)s"
-URL_PATTERN = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
+URL_PATTERN = re.compile(r"https?\\?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
 URL_TRAILING_CHARS = ".,;:!?)]}\"'，。；：！？、）】》”’"
 NO_WATERMARK_MARKERS = ("no_watermark", "no-watermark", "nowatermark", "without_watermark", "without-watermark", "无水印")
 WATERMARK_MARKERS = ("playwm", "watermark", "watermarked", "with_watermark", "with-watermark")
@@ -160,6 +161,7 @@ class DownloadResult:
     output_dir: Path
     files: list[Path]
     cookies: CookieOptions = field(default_factory=CookieOptions)
+    video_resolution: str | None = None
 
 
 ProgressHook = Callable[[dict[str, Any]], None]
@@ -174,7 +176,8 @@ def extract_url_from_text(text: str) -> str:
     if not match:
         raise VideoDownloaderError("没有识别到 http(s) 链接，请粘贴视频 URL 或平台分享文案。")
 
-    return match.group(0).rstrip(URL_TRAILING_CHARS)
+    # Some chat clients escape the scheme colon when copying a share message.
+    return match.group(0).replace(r"\:", ":", 1).rstrip(URL_TRAILING_CHARS)
 
 
 def parse_video(url: str, cookies: CookieOptions | None = None) -> VideoInfo:
@@ -590,15 +593,15 @@ def download_video(
     cleaned_url = extract_url_from_text(url)
     directory = Path(output_dir).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    final_files: list[Path] = []
+    staged_files: list[Path] = []
 
     class CaptureOutput(PostProcessor):
         def run(self, info):
             value = info.get("filepath")
             if value:
-                path = Path(value).resolve()
-                if directory in path.parents and path.is_file() and path not in final_files:
-                    final_files.append(path)
+                path = Path(value)
+                if path.parent == staging and path not in staged_files:
+                    staged_files.append(path)
             return [], info
 
     def hook(status: dict[str, Any]) -> None:
@@ -607,7 +610,6 @@ def download_video(
 
     ydl_opts: dict[str, Any] = {
         "format": selector,
-        "outtmpl": str(directory / OUTPUT_TEMPLATE),
         "merge_output_format": "mp4",
         "progress_hooks": [hook],
         "noplaylist": True,
@@ -625,19 +627,27 @@ def download_video(
         ydl_opts["http_headers"] = http_headers
     ydl_opts.update((cookies or CookieOptions()).to_ydl_opts())
 
+    # yt-dlp treats an existing title/id as complete even when the selected format differs.
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.add_post_processor(CaptureOutput(ydl), when="after_move")
-            exit_code = ydl.download([cleaned_url])
+        with TemporaryDirectory(prefix=".media-download-", dir=directory) as temporary:
+            staging = Path(temporary)
+            ydl_opts["outtmpl"] = str(staging / OUTPUT_TEMPLATE)
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.add_post_processor(CaptureOutput(ydl), when="after_move")
+                exit_code = ydl.download([cleaned_url])
             if exit_code:
                 raise VideoDownloaderError("下载未完成。", code="download_failed")
-    except DownloadCancelled:
+
+            # Only publish after the whole job succeeds, including post-processing.
+            if not staged_files or any(
+                path.is_symlink() or not path.is_file() or not path.stat().st_size for path in staged_files
+            ):
+                raise VideoDownloaderError("未找到本次下载的输出文件，请重新解析。", code="output_missing")
+            final_files = [finalize_download(path, directory / path.name) for path in staged_files]
+    except VideoDownloaderError:
         raise
     except Exception as exc:
         raise build_downloader_error(exc, cleaned_url) from exc
-
-    if not final_files:
-        raise VideoDownloaderError("未找到本次下载的输出文件，请重新解析。", code="output_missing")
 
     return DownloadResult(output_dir=directory, files=final_files, cookies=cookies or CookieOptions())
 
@@ -676,7 +686,7 @@ def download_direct_video(
         for index, url in enumerate(urls):
             try:
                 download_direct_file(url, part_path, info.http_headers or {}, progress_hook=progress_hook)
-                validate_media_file(part_path, "video", expected_duration=info.duration)
+                resolution = validate_media_file(part_path, "video", expected_duration=info.duration)
                 break
             except DownloadCancelled:
                 raise
@@ -687,7 +697,7 @@ def download_direct_video(
         final_path = finalize_download(part_path, requested_path)
     if progress_hook:
         progress_hook({"status": "finished"})
-    return DownloadResult(output_dir=directory, files=[final_path])
+    return DownloadResult(output_dir=directory, files=[final_path], video_resolution=resolution)
 
 
 def download_direct_video_with_audio(
@@ -728,7 +738,11 @@ def download_direct_file(
     try:
         with urlopen(request, timeout=60, context=ssl_context()) as response, part_path.open("wb") as file:
             reject_error_content_type(response.headers.get("content-type", ""))
-            total = response.length or parse_content_length(response.headers.get("content-length"))
+            # HTTPResponse.length counts down as data is read. Keep the original byte count.
+            declared = response.headers.get("Content-Length", response.headers.get("content-length"))
+            total = parse_content_length(declared if declared is not None else getattr(response, "length", None))
+            if declared is not None and (total is None or total < 0):
+                raise VideoDownloaderError("媒体文件长度无效，请重新下载。", code="invalid_media")
             downloaded = 0
             while True:
                 chunk = response.read(1024 * 512)
@@ -747,14 +761,17 @@ def download_direct_file(
                             "eta": None,
                         }
                     )
-    except DownloadCancelled:
-        part_path.unlink(missing_ok=True)
-        raise
+            if not downloaded or (total is not None and downloaded != total):
+                raise VideoDownloaderError("媒体文件下载不完整，请重新下载。", code="invalid_media")
     except VideoDownloaderError:
         part_path.unlink(missing_ok=True)
         raise
-    except (HTTPError, URLError, OSError) as exc:
+    except (HTTPException, OSError) as exc:
         part_path.unlink(missing_ok=True)
+        if not isinstance(exc, HTTPError) and isinstance(exc, (HTTPException, URLError, ConnectionError, TimeoutError, ssl.SSLError)):
+            raise VideoDownloaderError(
+                "媒体传输中断，请稍后重试。", code="network_timeout", raw_message=str(exc)
+            ) from exc
         raise build_downloader_error(exc, url) from exc
 
 
@@ -884,7 +901,7 @@ def reject_error_content_type(content_type: str) -> None:
         raise VideoDownloaderError("平台返回了错误页面，而不是媒体文件。", code="invalid_media")
 
 
-def validate_media_file(path: Path, media_type: str, expected_duration: int | None = None) -> None:
+def validate_media_file(path: Path, media_type: str, expected_duration: int | None = None) -> str | None:
     with path.open("rb") as stream:
         head = stream.read(4096)
     stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
@@ -897,6 +914,18 @@ def validate_media_file(path: Path, media_type: str, expected_duration: int | No
     video = video or (len(head) > 188 and head[0] == 0x47 and head[188] == 0x47)
     if not (image if media_type == "image" else video):
         raise VideoDownloaderError("资源不是完整的媒体文件，请重新解析。", code="invalid_media")
+    if media_type == "image":
+        # Without Content-Length, an early EOF can leave a plausible header but no image trailer.
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 1024))
+            tail = stream.read()
+        if (
+            (head.startswith(b"\x89PNG") and b"IEND\xaeB\x60\x82" not in tail)
+            or (head.startswith(b"\xff\xd8\xff") and b"\xff\xd9" not in tail)
+            or (head.startswith(b"RIFF") and int.from_bytes(head[4:8], "little") + 8 > path.stat().st_size)
+        ):
+            raise VideoDownloaderError("媒体文件下载不完整，请重新下载。", code="invalid_media")
+        return None
     probe = shutil.which("ffprobe")
     if media_type == "video" and probe:
         try:
@@ -917,6 +946,8 @@ def validate_media_file(path: Path, media_type: str, expected_duration: int | No
                 actual_duration = 0
             if actual_duration and actual_duration < expected_duration * 0.75:
                 raise VideoDownloaderError("视频文件明显不完整，请重新解析。", code="invalid_media")
+        return f"{streams[0]['width']}x{streams[0]['height']}"
+    return None
 
 
 def download_video_auto(

@@ -245,15 +245,15 @@ PY
           "$VENV/bin/python" -m pip --version >/dev/null 2>&1
         }}
 
-        install_playwright_chromium() {{
-          info "正在安装后台浏览器组件..."
-          if "$VENV/bin/python" -m playwright install chromium; then
+        install_playwright_browser() {{
+          info "正在安装后台浏览器组件：$1..."
+          if "$VENV/bin/python" -m playwright install "$1"; then
             return 0
           fi
           for host_url in $PLAYWRIGHT_DOWNLOAD_HOSTS; do
             [ -z "$host_url" ] && continue
             info "正在尝试浏览器组件镜像：$host_url"
-            if PLAYWRIGHT_DOWNLOAD_HOST="$host_url" "$VENV/bin/python" -m playwright install chromium; then
+            if PLAYWRIGHT_DOWNLOAD_HOST="$host_url" "$VENV/bin/python" -m playwright install "$1"; then
               return 0
             fi
           done
@@ -393,8 +393,11 @@ PY
           info "Python 依赖安装失败。请检查网络后重试；如果官方源不可用，安装器会自动尝试国内镜像。"
           exit 1
         fi
-        if ! install_playwright_chromium; then
+        if ! install_playwright_browser chromium; then
           info "后台浏览器组件下载失败。多数平台仍可解析；抖音等需要浏览器辅助的平台可能暂时不可用，可换网络后重新运行安装器。"
+        fi
+        if ! install_playwright_browser webkit; then
+          info "WebKit 安装失败，小红书公开笔记将尝试使用 Chromium。"
         fi
 
         install_ffmpeg_dependency || true
